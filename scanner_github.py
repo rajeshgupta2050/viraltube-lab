@@ -97,12 +97,125 @@ def merge_fmt(found, cid, fmt):
     found[cid] = "Dono" if cid in found and found[cid] != fmt else fmt
 
 
+def clean_description(text):
+    text = re.sub(r"https?://\S+|www\.\S+", "", text or "")
+    text = re.sub(r"[\w.+-]+@[\w-]+\.[\w.-]+", "", text)
+    text = re.sub(r"[ \t]+", " ", text)
+    text = re.sub(r"\n{3,}", "\n\n", text).strip()
+    return text[:300].rstrip() + ("…" if len(text) > 300 else "")
+
+
+def collect_video(videos, seen, item):
+    sn = item.get("snippet", {})
+    vid = item.get("id")
+    if not vid or vid in seen or not sn.get("channelId"):
+        return
+    seen.add(vid)
+    secs = parse_duration(item.get("contentDetails", {}).get("duration"))
+    fmt = "Shorts" if 0 < secs <= 180 else "Long"
+    thumbs = sn.get("thumbnails", {})
+    thumb = (thumbs.get("high") or thumbs.get("medium")
+             or thumbs.get("default") or {}).get("url", "")
+    videos.append({
+        "id": vid, "title": (sn.get("title") or "").strip(),
+        "description": sn.get("description") or "",
+        "tags": (sn.get("tags") or [])[:15],
+        "channel": sn.get("channelTitle") or "",
+        "channel_id": sn.get("channelId") or "",
+        "thumbnail": thumb,
+        "views": int(item.get("statistics", {}).get("viewCount", 0) or 0),
+        "format": fmt,
+        "url": f"https://www.youtube.com/watch?v={vid}",
+    })
+
+
+def public_video(v, extra=None):
+    out = {"title": v["title"], "channel": v["channel"],
+           "channel_id": v.get("channel_id", ""), "views": v["views"],
+           "format": v["format"], "url": v["url"],
+           "thumbnail": v.get("thumbnail", ""), "tags": v.get("tags", [])[:10]}
+    if extra:
+        out.update(extra)
+    return out
+
+
+def build_viral(videos, subs_by_id=None):
+    """Videos se viral hashtags/titles/descriptions/outliers (extra quota nahi).
+
+    subs_by_id: {channel_id: subscribers} — outlier (views >= 5x subs) ke liye.
+    """
+    tag_stats = {}
+    for v in videos:
+        found_tags = {}
+        text = v["title"] + "\n" + v["description"]
+        for raw in re.findall(r"#([^\s#.,!?;:()\[\]{}<>\"']+)", text):
+            tag = raw.strip("_-").lower()
+            if len(tag) >= 2:
+                found_tags[tag] = "#" + tag
+        for raw in v["tags"]:
+            tag = re.sub(r"[^\w]", "", raw.lower().replace(" ", ""))
+            if len(tag) >= 2:
+                found_tags.setdefault(tag, "#" + tag)
+        for tag, display in found_tags.items():
+            st = tag_stats.setdefault(tag, {"tag": display, "count": 0, "views": 0})
+            st["count"] += 1
+            st["views"] += v["views"]
+    hashtags = sorted(tag_stats.values(),
+                      key=lambda x: (x["views"], x["count"]), reverse=True)[:40]
+    by_views = sorted(videos, key=lambda v: v["views"], reverse=True)
+    titles = [public_video(v) for v in by_views if v["title"]][:30]
+    viral_videos = [public_video(v) for v in by_views if v["title"]][:60]
+    descriptions = []
+    for v in by_views:
+        desc = clean_description(v["description"])
+        if len(desc) >= 40:
+            descriptions.append(public_video(v, {"description": desc}))
+        if len(descriptions) >= 20:
+            break
+    # Outlier: views subscribers ke 5 guna ya zyada (chhota channel, bada dhamaka)
+    outliers = []
+    subs_by_id = subs_by_id or {}
+    for v in by_views:
+        subs = subs_by_id.get(v.get("channel_id")) or 0
+        if subs > 0 and v["views"] >= 5 * subs:
+            outliers.append(public_video(v, {
+                "subscribers": subs,
+                "ratio": round(v["views"] / subs, 1)}))
+        if len(outliers) >= 30:
+            break
+    outliers.sort(key=lambda x: x["ratio"], reverse=True)
+    # Channel detail ke liye: har channel ki top 3 videos (kul cap 150 channels)
+    top_by_channel = {}
+    for v in by_views:
+        cid = v.get("channel_id")
+        if not cid or not v["title"]:
+            continue
+        lst = top_by_channel.setdefault(cid, [])
+        if len(lst) < 3:
+            lst.append({"title": v["title"], "views": v["views"],
+                        "format": v["format"], "url": v["url"],
+                        "thumbnail": v.get("thumbnail", "")})
+    if len(top_by_channel) > 150:
+        keep = sorted(top_by_channel,
+                      key=lambda c: top_by_channel[c][0]["views"],
+                      reverse=True)[:150]
+        top_by_channel = {c: top_by_channel[c] for c in keep}
+    return {"viral_hashtags": hashtags, "viral_titles": titles,
+            "viral_descriptions": descriptions, "viral_videos": viral_videos,
+            "outlier_videos": outliers,
+            "channel_top_videos": top_by_channel}
+
+
 def discover(scanner, region, queries, max_searches):
-    """Trending + recent search se {channel_id: Shorts/Long/Dono}."""
-    found = {}
+    """Trending + search se ({channel_id: format}, videos list).
+
+    part me statistics jodne se quota nahi badhta (videos.list = 1 unit/call),
+    aur wahi videos viral hashtags/titles/descriptions ke kaam aate hain.
+    """
+    found, videos, seen = {}, [], set()
     token = None
     for page in range(2):
-        params = {"part": "snippet,contentDetails", "chart": "mostPopular",
+        params = {"part": "snippet,contentDetails,statistics", "chart": "mostPopular",
                   "regionCode": region, "maxResults": 50}
         if page:
             if not token:
@@ -114,6 +227,7 @@ def discover(scanner, region, queries, max_searches):
             secs = parse_duration(item.get("contentDetails", {}).get("duration"))
             merge_fmt(found, item["snippet"]["channelId"],
                       "Shorts" if 0 < secs <= 180 else "Long")
+            collect_video(videos, seen, item)
 
     published_after = (datetime.now(timezone.utc) - timedelta(days=3)).strftime(
         "%Y-%m-%dT%H:%M:%SZ")
@@ -130,12 +244,13 @@ def discover(scanner, region, queries, max_searches):
         if not chunk:
             break
         data = scanner.call("videos", {
-            "part": "snippet,contentDetails", "id": ",".join(chunk)})
+            "part": "snippet,contentDetails,statistics", "id": ",".join(chunk)})
         for item in data.get("items", []):
             secs = parse_duration(item.get("contentDetails", {}).get("duration"))
             merge_fmt(found, item["snippet"]["channelId"],
                       "Shorts" if 0 < secs <= 180 else "Long")
-    return found
+            collect_video(videos, seen, item)
+    return found, videos
 
 
 def fetch_into_history(scanner, history, found):
@@ -204,7 +319,7 @@ def growth(snaps, days, today):
     return snaps[today.isoformat()]["subs"] - best
 
 
-def build_data(history):
+def build_data(history, viral=None):
     today = today_ist()
     out = []
     for cid, c in history.get("channels", {}).items():
@@ -237,10 +352,17 @@ def build_data(history):
         })
     out.sort(key=lambda c: (c["growth_1d"] is not None, c["growth_1d"] or 0),
              reverse=True)
+    viral = viral or {}
     return {
         "generated_at": datetime.now(IST).isoformat(timespec="seconds"),
         "demo": bool(out) and all(c["is_demo"] for c in out),
         "channels": out,
+        "viral_hashtags": viral.get("viral_hashtags", []),
+        "viral_titles": viral.get("viral_titles", []),
+        "viral_descriptions": viral.get("viral_descriptions", []),
+        "viral_videos": viral.get("viral_videos", []),
+        "outlier_videos": viral.get("outlier_videos", []),
+        "channel_top_videos": viral.get("channel_top_videos", {}),
     }
 
 
@@ -259,6 +381,82 @@ DEMO = [
     ("DEMO Rhyme Wala Dost", 128_000, 6_300, 15_900, 4_600_000, "Kids", "Dono", 73),
     ("DEMO Purana Channel Example", 5_200_000, 2_100, 11_000, 240_000_000, "Entertainment", "Long", 900),
 ]
+
+
+DEMO_VIRAL = {
+    "viral_hashtags": [
+        {"tag": "#shorts", "count": 42, "views": 98_000_000, "is_demo": 1},
+        {"tag": "#viral", "count": 35, "views": 76_000_000, "is_demo": 1},
+        {"tag": "#hindikahani", "count": 21, "views": 41_000_000, "is_demo": 1},
+        {"tag": "#jcb", "count": 18, "views": 33_000_000, "is_demo": 1},
+        {"tag": "#toytruck", "count": 15, "views": 27_000_000, "is_demo": 1},
+        {"tag": "#kidsvideo", "count": 14, "views": 22_000_000, "is_demo": 1},
+        {"tag": "#funny", "count": 12, "views": 19_000_000, "is_demo": 1},
+        {"tag": "#bhajan", "count": 9, "views": 11_000_000, "is_demo": 1},
+    ],
+    "viral_titles": [
+        {"title": "DEMO आधी रात को आया काला ट्रक! 😱 फिर जो हुआ…", "channel": "DEMO Chhoti Gaadi Kahani",
+         "views": 45_000_000, "format": "Shorts", "url": "https://www.youtube.com/", "is_demo": 1},
+        {"title": "DEMO JCB ने बचाई पुलिस कार! 🚜 मज़ेदार कहानी", "channel": "DEMO Toy Truck World",
+         "views": 31_000_000, "format": "Long", "url": "https://www.youtube.com/", "is_demo": 1},
+        {"title": "DEMO गाँव की सबसे funny comedy 😂 अंत तक देखो", "channel": "DEMO Village Comedy Tadka",
+         "views": 24_000_000, "format": "Shorts", "url": "https://www.youtube.com/", "is_demo": 1},
+    ],
+    "viral_descriptions": [
+        {"title": "DEMO आधी रात को आया काला ट्रक! 😱", "channel": "DEMO Chhoti Gaadi Kahani",
+         "views": 45_000_000, "format": "Shorts", "url": "https://www.youtube.com/", "is_demo": 1,
+         "description": "DEMO: आधी रात को खिलौना गाँव में आया काला ट्रक और उठा ले गया सारी गाड़ियाँ! "
+                        "क्या JCB सबको बचा पाएगी? पूरी कहानी अंत तक देखो और channel को subscribe करो। "
+                        "#shorts #hindikahani #toytruck"},
+        {"title": "DEMO JCB ने बचाई पुलिस कार! 🚜", "channel": "DEMO Toy Truck World",
+         "views": 31_000_000, "format": "Long", "url": "https://www.youtube.com/", "is_demo": 1,
+         "description": "DEMO: पुलिस कार कीचड़ में फँस गई, फिर आई पीली JCB! बच्चों के लिए मज़ेदार "
+                        "हिंदी कहानी। रोज़ नई कहानी के लिए subscribe करो। #jcb #kidsvideo #viral"},
+    ],
+    "viral_videos": [
+        {"title": "DEMO आधी रात को आया काला ट्रक! 😱 फिर जो हुआ…", "channel": "DEMO Chhoti Gaadi Kahani",
+         "channel_id": "DEMO0001", "views": 45_000_000, "format": "Shorts",
+         "url": "https://www.youtube.com/", "thumbnail": "", "is_demo": 1,
+         "tags": ["kala truck", "hindi kahani", "toy truck", "shorts"]},
+        {"title": "DEMO JCB ने बचाई पुलिस कार! 🚜 मज़ेदार कहानी", "channel": "DEMO Toy Truck World",
+         "channel_id": "DEMO0004", "views": 31_000_000, "format": "Long",
+         "url": "https://www.youtube.com/", "thumbnail": "", "is_demo": 1,
+         "tags": ["jcb", "kids video", "hindi story"]},
+        {"title": "DEMO गाँव की सबसे funny comedy 😂 अंत तक देखो", "channel": "DEMO Village Comedy Tadka",
+         "channel_id": "DEMO0002", "views": 24_000_000, "format": "Shorts",
+         "url": "https://www.youtube.com/", "thumbnail": "", "is_demo": 1,
+         "tags": ["village comedy", "funny", "shorts"]},
+        {"title": "DEMO छोटी गाड़ी पो पो पो 🎵 बच्चों का गाना", "channel": "DEMO Rhyme Wala Dost",
+         "channel_id": "DEMO0011", "views": 9_600_000, "format": "Shorts",
+         "url": "https://www.youtube.com/", "thumbnail": "", "is_demo": 1,
+         "tags": ["kids rhyme", "hindi song", "gaadi"]},
+    ],
+    "outlier_videos": [
+        {"title": "DEMO छोटी गाड़ी पो पो पो 🎵 बच्चों का गाना", "channel": "DEMO Rhyme Wala Dost",
+         "channel_id": "DEMO0011", "views": 9_600_000, "subscribers": 128_000, "ratio": 75.0,
+         "format": "Shorts", "url": "https://www.youtube.com/", "thumbnail": "",
+         "tags": ["kids rhyme", "hindi song"], "is_demo": 1},
+        {"title": "DEMO आधी रात को आया काला ट्रक! 😱 फिर जो हुआ…", "channel": "DEMO Chhoti Gaadi Kahani",
+         "channel_id": "DEMO0001", "views": 45_000_000, "subscribers": 2_450_000, "ratio": 18.4,
+         "format": "Shorts", "url": "https://www.youtube.com/", "thumbnail": "",
+         "tags": ["kala truck", "hindi kahani"], "is_demo": 1},
+        {"title": "DEMO JCB ने बचाई पुलिस कार! 🚜 मज़ेदार कहानी", "channel": "DEMO Toy Truck World",
+         "channel_id": "DEMO0004", "views": 31_000_000, "subscribers": 760_000, "ratio": 40.8,
+         "format": "Long", "url": "https://www.youtube.com/", "thumbnail": "",
+         "tags": ["jcb", "kids video"], "is_demo": 1},
+    ],
+    "channel_top_videos": {
+        "DEMO0001": [{"title": "DEMO आधी रात को आया काला ट्रक! 😱 फिर जो हुआ…",
+                      "views": 45_000_000, "format": "Shorts",
+                      "url": "https://www.youtube.com/", "thumbnail": ""}],
+        "DEMO0004": [{"title": "DEMO JCB ने बचाई पुलिस कार! 🚜 मज़ेदार कहानी",
+                      "views": 31_000_000, "format": "Long",
+                      "url": "https://www.youtube.com/", "thumbnail": ""}],
+        "DEMO0011": [{"title": "DEMO छोटी गाड़ी पो पो पो 🎵 बच्चों का गाना",
+                      "views": 9_600_000, "format": "Shorts",
+                      "url": "https://www.youtube.com/", "thumbnail": ""}],
+    },
+}
 
 
 def seed_demo():
@@ -281,7 +479,7 @@ def seed_demo():
             "channel_created": (today - timedelta(days=age)).isoformat(),
             "video_count": 40 + i * 7, "is_demo": 1, "snapshots": snaps}
     save_json(HISTORY_PATH, history)
-    save_json(DATA_PATH, build_data(history))
+    save_json(DATA_PATH, build_data(history, DEMO_VIRAL))
     print(f"✅ DEMO data ban gaya: {len(DEMO)} demo channels "
           "(naam ke aage DEMO hai — ye asli channels nahi hain).")
 
@@ -311,25 +509,38 @@ def main():
     history["channels"] = {k: v for k, v in history.get("channels", {}).items()
                            if not v.get("is_demo")}
     scanner = Scanner(api_key, args.budget)
-    stored = 0
+    stored, viral = 0, None
     try:
         print(f"🔍 Scan shuru… region={args.region}, budget={args.budget}")
-        found = discover(scanner, args.region, DEFAULT_QUERIES, args.searches)
+        found, videos = discover(scanner, args.region, DEFAULT_QUERIES, args.searches)
         print(f"   {len(found)} channels mile, details la raha hoon…")
         stored = fetch_into_history(scanner, history, found)
+        # Outlier ke liye channel subscribers chahiye — isliye viral data
+        # channel details aane ke BAAD banta hai (koi extra quota nahi).
+        subs_by_id = {}
+        for cid, c in history.get("channels", {}).items():
+            snaps = c.get("snapshots", {})
+            if snaps:
+                subs_by_id[cid] = snaps[max(snaps)]["subs"]
+        viral = build_viral(videos, subs_by_id)
     except QuotaExceeded as e:
         print(f"⏸️ {e} (use hue units: {scanner.spent})", file=sys.stderr)
         if not stored:
             return 0  # purana data.json/history.json waise hi rahega
     prune(history)
     save_json(HISTORY_PATH, history)
-    data = build_data(history)
+    data = build_data(history, viral)
     save_json(DATA_PATH, data)
-    viral = [c for c in data["channels"] if (c["growth_1d"] or 0) >= 10000]
+    viral_channels = [c for c in data["channels"] if (c["growth_1d"] or 0) >= 10000]
     print(f"✅ Scan pura: {stored} channels update, kul "
           f"{len(data['channels'])} save, quota {scanner.spent}/{args.budget}.")
-    print(f"🔥 Aaj viral (10,000+ subs/din): {len(viral)}")
-    if not viral:
+    print(f"🔥 Aaj viral (10,000+ subs/din): {len(viral_channels)}")
+    if viral:
+        print(f"#️⃣ Viral hashtags: {len(viral['viral_hashtags'])}, "
+              f"titles: {len(viral['viral_titles'])}, "
+              f"descriptions: {len(viral['viral_descriptions'])}, "
+              f"outliers: {len(viral['outlier_videos'])}")
+    if not viral_channels:
         print("ℹ️ Growth ke liye scanner ko kuch din roz chalna hoga.")
     return 0
 
